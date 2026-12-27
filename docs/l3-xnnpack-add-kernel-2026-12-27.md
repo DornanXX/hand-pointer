@@ -12,6 +12,7 @@
 - 与纯 CPU EP 的 XNNPACK 回放差异来自 XNNPACK 卷积本身的数值特性（~1e-5 扰动经运动学 LM 放大，聚类到不同解），不是 Add 内核导致；例如 l3_01 首帧 gap 107.667 vs 110.995 mm，l3_11 遮挡 clip 的 tracked 169 vs 168/pinchF 0 vs 26。
 - 额外发现并规避了一个**与本改动无关的既有非确定性**：Monado 双视角 worker 线程并行跑 KeyNet 时结果依赖调度，同一 clip 可出现 103.095 / 107.667 / 124.19 mm 三种首帧 gap。加 `MERCURY_WORKER_THREADS` 环境变量（默认仍为 4）后，回放测试设 1 即完全确定；`scripts/run_l3_suite.sh` 默认设 1。根因（两视角 keypoint 线程间竞态）待单独排查。
 - Android arm64 的 patched `libonnxruntime.so` 已交叉编译（见 §4）。
+- **真机上实测（2026-12-28，PGEM10 / Android 16，`mercury_bench --ep xnnpack`，iters=100，`taskset ff`）**：Add 进 XNNPACK 后设备 profile 确认 DetNet 的 10 个 Add 执行在 `XnnpackExecutionProvider`（原为 `CPUExecutionProvider`）；最佳配置从原来的 ORT t=2/xnn=2 变为 **t=4/xnn=4**，total p50 **4.01–4.14 ms**（det 1.20–1.23 / kpt 2.25–2.34），比旧库同配置（12.7–18.2 ms，Add 回退 CPU 时 4 线程严重退化）快 3–4×，比旧库最佳（t=2，7.08–7.97 ms）快 ~1.8×，比同窗口 CPU EP（t=3，11.77 ms）快 ~2.9×。详见 §5。
 
 ## 1. 实现
 
@@ -102,16 +103,70 @@ CPU EP 与 XNNPACK EP 对参考 numpy 结果 max abs 均为 0.0，两者互差 0
   - ELF 64-bit aarch64，stripped，**17,989,664 B（~17.2 MB）**，md5 `1d922edbc594f699d821b822b0a7f017`
   - 依赖仅 `libdl/liblog/libm/libc`（静态 libc++）
   - `strings` 含 `xnn_create_binary_elementwise_nd(xnn_binary_add) failed`、`com.ms.internal.nhwc`、`XnnpackExecutionProvider`，确认 Add 内核与内部 NHWC schema 已编入
-  - 构建耗时约 26 分钟；替换设备/bench 用的 `third_party/onnxruntime-android/jni/arm64-v8a/libonnxruntime.so` 即可在真机上验证（待手机在线）
+  - 构建耗时约 26 分钟；真机验证方法见 §5（设备上的库已备份为 `libonnxruntime.orig.so`，md5 `36360e7e38fc69117acf3a99eb5baee9`）
 
-## 5. 局限与下一步
+## 5. 真机实测（2026-12-28）
+
+设备：OPPO PGEM10（arm64-v8a，Android 16），adb over Tailscale（`100.99.180.122:5555`）。
+工具：`mercury_bench`（`tools/mercury-bench/build-android-qnn/mercury_bench`，不含 NNAPI 符号，因 patched lib 无 NNAPI EP），
+参数 `--models models --frames bright3.gray --iters 100 --warmups 10 --ep xnnpack --xnn-threads N --threads N`，
+`LD_LIBRARY_PATH=. taskset ff`。对照库：
+
+- 旧库 `libonnxruntime.orig.so`：官方 ORT 1.22 Android AAR，md5 `36360e7e38fc69117acf3a99eb5baee9`（Add 无 XNNPACK 内核，回退 CPU）
+- 新库 `libonnxruntime.so`：本补丁产物，md5 `1d922edbc594f699d821b822b0a7f017`
+
+### 5.1 设备端节点归属（ORT profile 实证）
+
+Android release 库的 `--verbose` 不再输出 ORT 节点分配日志（只有 9 行 bench 输出），改用 `--profile <prefix>` 生成 ORT chrome trace
+（ORT 会在文件名后追加 `_YYYY-MM-DD_HH-MM-SS.json`）。解析 DetNet 单次 `Run` 的 kernel 事件：
+
+| 库 | XNNPACK kernel 事件 | CPU kernel 事件 | Add 执行位置 | Add kernel 耗时 |
+|---|---:|---:|---|---:|
+| 旧库 | 58 | 26 | `CPUExecutionProvider` ×10 | 0.058 ms（10 次合计） |
+| 新库 | 68 | 16 | `XnnpackExecutionProvider` ×10 | 0.060 ms（10 次合计） |
+
+- 两层模型里 DetNet 的 10 个 Add 全部从 CPU 搬到 XNNPACK；profile 文件只保留了一个 session 的 trace（KeyNet 的 12 个 Add 已由 host verbose 日志确认，设备侧为同源二进制）。
+- Add 算子本身耗时几乎不变（~6 µs/个），收益来自消除 10/12 个跨 EP 边界（CPU↔XNNPACK 布局转置/拷贝）以及随之消失的线程争用。
+
+### 5.2 新旧库对照（`--xnn-threads N --threads N`，单位 ms，total 为 p50）
+
+同窗口交替测量（每项括号内为该配置多次运行范围）：
+
+| 线程 (ORT/xnn) | 旧库 total p50 | 新库 total p50 | 旧库 det | 新库 det | 旧库 kpt | 新库 kpt |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 / 1 | 8.76（历史） | 8.46 | 2.90 | 2.81 | 5.21 | 4.96 |
+| 2 / 2 | 7.08–7.97（6 次） | 6.35–6.58（5 次） | 2.77–3.14 | 2.09–2.19 | 3.69–3.84 | 3.60–3.65 |
+| 3 / 3 | 6.59 / 8.61（2 次） | 5.24 / 5.25（2 次） | 2.78 / 3.42 | 1.69 / 1.70 | 3.11 / 3.88 | 2.91 / 2.91 |
+| 4 / 4 | 12.74 / 18.24（2 次） | 4.01–4.79（5 次） | 6.00 / 6.74 | 1.20–1.64 | 5.57 / 8.61 | 2.25–2.52 |
+
+- 旧库开启 4 线程时会因为大量 CPU↔XNNPACK 分区切换（每个 Add 都回退 CPU）出现严重退化，2 线程是它的最优；这也是旧报告中“XNN 只建议 2 线程”的来源。
+- 新库 t=4 最稳：5 次 total p50 = 4.038 / 4.007 / 4.139 / 4.063 / 4.793，p95 5.1–7.0，mean 4.24–5.27，det_runs 100/100 命中、max_conf 0.9962（确定性不变）。
+- 线程数悬崖：新库 t=5 total p50 4.07（但 p95 8.77）；t=6 退化到 13.61；t=8 到 49.93。不要超过 5。
+- 同窗口 CPU EP（threads=3）total p50 = 11.77 ms（pre 0.53 / det 4.64 / kpt 6.44），新库 XNNPACK t=4 比它快 ~2.9×。
+- 仅模型+前端口径，t=4 单帧 4.1 ms ≈ 244 Hz 的计算余量（不含征用检测/驱动/渲染），远优于 CPU EP 的 ~85 Hz。
+
+### 5.3 设备端产物与命令
+
+```sh
+S=100.99.180.122:5555
+# 设备：/data/local/tmp/mb/gate2/{libonnxruntime.so(libonnxruntime.add.so), libonnxruntime.orig.so,
+#        mercury_bench_ep_new, models/, bright3.gray}
+adb -s $S push tools/mercury-bench/build-android-qnn/mercury_bench /data/local/tmp/mb/gate2/mercury_bench_ep_new
+adb -s $S shell 'cd /data/local/tmp/mb/gate2 && cp libonnxruntime.add.so libonnxruntime.so &&   LD_LIBRARY_PATH=. taskset ff ./mercury_bench_ep_new --models models --frames bright3.gray   --iters 100 --warmups 10 --ep xnnpack --xnn-threads 4 --threads 4 --label xnn4 --json xnn4.json'
+```
+
+`mercury_bench` 本次新增两个诊断选项（提交在 Monado_CV10）：`--profile FILE`（`SessionOptions::EnableProfiling`，用于查每个 kernel 的 provider）与
+`--verbose`（把 Env 日志级别调到 VERBOSE；host 有效，Android release 无效）。Old 库下需用无 NNAPI 引用的 bench 二进制（`build-android-qnn` 产物），否则启动时报 `cannot locate symbol OrtSessionOptionsAppendExecutionProvider_Nnapi`。
+
+## 6. 局限与下一步
 
 - 内核只接受 float32、rank-4、dims 已知且正的 Add；不处理 QDQ/int8/fp16/rank 可变/低秩 bias 广播，不参与 Clip 融合（XNNPACK 的 binary op 本身支持 output_min/max clamp，但 Add+Clip 融合需要额外图模式，本次未做）。
-- 真机时延收益待手机上线后测：host macOS x86_64 上 XNNPACK **没有**参考意义（`mercury_bench` 实测 total p50：CPU 5.49 ms vs XNNPACK 6.20 ms（det p50 1.33 vs 1.99 ms，kpt 2.36 vs 2.55 ms））；真机（8 Gen 2）需对比改造前后 XNNPACK 的分区转置开销与 Add 本身耗时。预期收益主要是消除 22 个 Add 的 CPU 往返/转置边界，而不是 Add 算子本身变快。
+- 真机实测已完成（§5）：Add 内核把 XNNPACK 最佳配置从 t=2（~7.5 ms）推到 t=4（~4.1 ms），并消除了旧库 t=4 的分区切换退化。
+- 后续集成注意：Monado APK 里若切到 XNNPACK 路径，应把 ORT/xnn 线程设为 4（不要用默认 8 或沿用 CPU 的 3）；仍需保留 CPU EP 回退开关。设备侧 12 段端到端回归需要重新打包 APK（APK 内 `libonnxruntime.so` 尚未替换）并在真机跑采集/跟踪链路，本轮只完成了 bench 口径的模型耗时验证；离线 12 段回放结论见 §3.3（host 上完成）。
 - 多视角 worker 竞态（见 §3.3）是独立于本任务的真实问题，影响回放可复现性和生产端逐次一致性；建议后续单独定位（可用 TSan 或把 keypoint 线程改为顺序）。
 - 其余 KeyNet CPU fallback（BatchNorm/Clip/Reshape/Unsqueeze/Mul/Concat/Flatten + nchwc 重排）仍在；Add 解决后最大单类边界已消失，若还要继续压缩，需要给 XNNPACK EP 补 Concat/Mul/Reshape 等，成本高收益小，暂不做。
 
-## 6. 产物位置
+## 7. 产物位置
 
 - ORT 补丁与复现脚本：`Monado_CV10/tools/ort-xnnpack-add/{xnnpack-add.patch,README.md,scripts/}`；host patched lib 在 `~/hvrg/ort-src/build_host/Release/libonnxruntime.1.22.0.dylib`；Android 产物见 §4。
 - 验证日志/数据：`~/hvrg/ort-src/`（源码+deps）、`/tmp/ort_check/`（数值对拍工具与输入输出）、`~/hvrg/mercury-probe/quant/replay_ab/`（A/B 回放）、`replay_full/{cpu_det,xnn_det}/`（12 段对比）。

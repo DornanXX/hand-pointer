@@ -20,6 +20,9 @@
   后续任何对比必须在同一时段交错复测，至少 2 轮。
 - 手机端工具与数据在 `/data/local/tmp/mb/gate2/`（`mercury_bench_ep`、`libonnxruntime.so`、`models/`、`bright3.gray`），
   adb 走 Tailscale DERP 很慢（~5–10 KB/s），换 USB / 同网段前尽量少推大文件。
+- **2026-12-28 更新（XNNPACK Add 内核上线后）**：patched lib（md5 `1d922edb…`）下最佳配置变为 **ORT t=4 / xnn=4**，
+  total p50 **4.01–4.14 ms**（det 1.20–1.23 / kpt 2.25–2.34），比旧库同配置（12.7–18.2 ms）快 3–4×，比旧库最佳 t=2（~7.5 ms）快 ~1.8×，
+  比同窗口 CPU t=3（11.77 ms）快 ~2.9×；t=5 无进一步收益（p95 8.8），t≥6 悬崖（t=6 13.6 ms、t=8 49.9 ms）。详见 `docs/l3-xnnpack-add-kernel-2026-12-27.md` §5。
 
 ## 1. 方向 R1：QNN EP（骁龙 Hexagon HTP / NPU）——潜力最大、成本最高
 
@@ -133,7 +136,8 @@
 
 - `tools/mercury-bench` 的 `kpt_pre` 是轴对齐 ROI 近似，正式接入 `hg_sync` 时须换回 Mercury stereographic 采样；
   该近似只影响 `kpt_pre` 计时口径（0.02–0.06 ms），不影响模型本身耗时。
-- XNNPACK 路径必须 `session.intra_op.allow_spinning=0`；线程数给 2（不要设 4+，也不要绑单核配多线程）。
+- XNNPACK 路径必须 `session.intra_op.allow_spinning=0`；**旧库（Add 回退 CPU）线程数给 2**（4 线程会因频繁分区切换退化到 12–18 ms）；
+  **Add 内核 patched lib 下改为 4/4**（5 线程内无进一步收益，≥6 悬崖），仍不要绑单核配多线程。
 - 离线验证顺序：`mercury_bench` 3 帧 → 12 段 L3 回放（det/pinch/keypoint/手性）→ 真机 A/B（与 Java MediaPipe 对比，
   保留 MediaPipe 回退开关）→ 记录 15 Hz 下掉帧与端到端延迟。
 
@@ -142,8 +146,12 @@
 ```sh
 # 设备侧（adb 已连时）：EP 对比复测
 cd /data/local/tmp/mb/gate2
+# 旧库（无 Add 内核）：
 LD_LIBRARY_PATH=. taskset ff ./mercury_bench_ep --models models --frames bright3.gray \
   --iters 100 --warmups 10 --ep xnnpack --xnn-threads 2 --threads 2 --json xnn2.json
+# 新库（patched lib，bench 需用 build-android-qnn 的无 NNAPI 符号版本）：
+LD_LIBRARY_PATH=. taskset ff ./mercury_bench_ep_new --models models --frames bright3.gray \
+  --iters 100 --warmups 10 --ep xnnpack --xnn-threads 4 --threads 4 --json xnn4.json
 LD_LIBRARY_PATH=. taskset ff ./mercury_bench_ep --models models --frames bright3.gray \
   --iters 100 --warmups 10 --ep cpu --threads 3 --json cpu3.json
 ```
