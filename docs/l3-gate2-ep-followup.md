@@ -72,6 +72,20 @@
 
 ## 2. 方向 R2：XNNPACK 覆盖率与图手术（低风险，可能再省 1–2 ms）
 
+> **预研结果（2026-12-27）：见 `docs/l3-graph-surgery-2026-12-27.md`。**
+> 源码核实：ORT v1.22（及 main）XNNPACK EP 原生只支持 Conv/ConvTranspose/MaxPool/AveragePool/Resize/
+> Gemm/MatMul/Softmax，Clip/Relu 仅融合进 Conv/MaxPool/AveragePool；**Add 不支持**。
+> 静态分区账本：DetNet 原始 14 XNNPACK 分区/12 CPU 分区（20 fallback），KeyNet 18/11（26 fallback）；
+> 边界张量量 96–97% 来自残差 Add（10+12 个）。
+> 已实现并验证完整图手术（FC 尾→Conv、BN 折叠、Clip 接 Conv、no-op Pad/Unsqueeze 清理）：
+> 输出 max abs diff 3.6e-7（det）/≤3.8e-6（kpt），分区降到 11/6 与 14/9，但边界量仅 -3.3%/-0.3%；
+> **host 12 段回放 5/12 段发生变化**：l3_10 左手捏合 2→0、手势 None 24；l3_11 遮挡 tracked 169→161 + 1 次误捏合；
+> 分模型各自也触发。位精确清理（KeyNet Pad/Unsqueeze，diff=0）回放完全一致但分区不变。
+> 判定：**完整图手术不直接进主线**（收益小、1e-7 浮点重排即触发阈值/求解分支翻转）；真杠杆是给
+> XNNPACK EP 补 Add 内核（可消 96–97% 边界）或保持 CPU NCHWc（已把 Add 融进 Conv residual）。
+> 脚本 `Monado_CV10/tools/mercury-bench/surgery/`（提交 `c8f6ade`）。真机 `--ep xnnpack --models <术后目录>`
+> 可量实际 ms；R2 的 per-session 线程与 `.ort` 格式仍待真机。
+
 **现状**：XNNPACK 2 线程比 CPU 快约 20%，但模型里大量算子不在 XNNPACK EP 支持表里：
 - DetNet：Conv 51（支持）、Clip 36（不支持）、Add 10（不支持）、Gemm 3（支持）、BatchNorm 2（运行时一般被折叠）、
   Slice 4、Sigmoid 1、Flatten 1（不支持）。
