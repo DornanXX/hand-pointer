@@ -23,6 +23,21 @@
 
 ## 1. 方向 R1：QNN EP（骁龙 Hexagon HTP / NPU）——潜力最大、成本最高
 
+> **预研结果（2026-12-27）：见 `docs/l3-quant-preresearch-2026-12-27.md`。**
+> ① 包体：ORT QNN AAR 不含 QNN 库，需 `com.qualcomm.qti:qnn-runtime:2.33.0`（Qualcomm AI Hub Model License，非 MIT）；
+>    HTP v73 在线构图 5 个库 64.9 MB raw / 26.0 MB gz（其中 `libQnnHtpPrepare.so` 51.8 MB raw / 21.5 MB gz），
+>    QDQ 模型省 7.5 MB gz → 净增 APK ~18.5 MB（72.5→~91 MB）。离线 context 可去掉 Prepare（13.2 MB raw / 4.5 MB gz），
+>    但需 x86 Linux/Windows + QAIRT SDK 且每 SoC 一份 context。
+> ② 精度（主机 ORT CPU 模拟 QDQ + 生产路径 12 段回放，标定 clip 01–08 / 测试 09–12）：
+>    **a8w8 淘汰**（DetNet 命中 99/192 vs 171；回放 l3_04 0/191、l3_08 67/170）；
+>    **a16w8 仍非无损**：l3_03 低光捏合 0/0（FP32 3/3，最小 gap/palm 0.481→0.553 撞 0.565 门）、
+>    l3_11 遮挡 tracked 141 vs 169，只量化 KeyNet 时 l3_01 捏合 0/0 / 手势 None 125 且 l3_11/l3_08 出现误捏合。
+>    坑：KeyNet `lastKeypoints` 输入也会被量化，标定不能用全 0（scale 退化 1.0）。
+> ③ 工具已就绪：`mercury-bench --ep qnn`、`--qnn-opt`、`--no-cpu-fallback`、
+>    `scripts/fetch_qnn_android.sh`、`build_android.sh ... qnn`（Android arm64 交叉编译通过）。
+> ④ 判定：a8w8 排除；a16w8 暂列「条件候选」——等真机实测速度（需 ≥2× XNNPACK 7.8 ms 才值得 18.5 MB/许可成本），
+>    且需 QAT/混合精度 + 12 段阈值重扫，不直接进主线。量化脚本在 `Monado_CV10/tools/mercury-bench/quant/`。
+
 **为什么值得记**：CPU/XNNPACK 下 det 3.3 + kpt 3.8 ms 已是大头；QNN HTP 走 Hexagon NPU，
 公开样本（Qualcomm AI Hub，YOLOv5/FFNet 等）能到 10–18 ms 级（含更大模型），对两个小模型理论上还有数倍空间。
 但它是**换精度/换运行时**的工程，不是改个参数。
