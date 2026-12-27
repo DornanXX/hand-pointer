@@ -86,6 +86,19 @@
 > 脚本 `Monado_CV10/tools/mercury-bench/surgery/`（提交 `c8f6ade`）。真机 `--ep xnnpack --models <术后目录>`
 > 可量实际 ms；R2 的 per-session 线程与 `.ort` 格式仍待真机。
 
+> **Add 内核已实现（2026-12-27 晚）：见 `docs/l3-xnnpack-add-kernel-2026-12-27.md`。**
+> 给 ORT v1.22.0 XNNPACK EP 补了 float32 rank-4 Add 内核（`xnn_create_binary_elementwise_nd(xnn_binary_add)`，
+> 注册在 `kMSInternalNHWCDomain` 13/14）+ layout transform 把 XNNPACK 名下 rank-4 Add 转 NHWC。
+> Host verbose 日志：DetNet 10/10、KeyNet 12/12 Add **全部落到 XnnpackExecutionProvider**（CPU 仅 9 / 24 节点）；
+> 静态账本边界量 102,800→3,440（-96.7%）、904,654→52,686（-94.2%），分区 14/12→4/7、18/11→7/6。
+> 数值 vs CPU ≤1.3e-5、21 点质心 0.00000 px；合成 `[1,8,10,12]+[1,8,1,1]` 广播测试 CPU/XNN/参考全 0 差。
+> 回放隔离 A/B（临时开关让 Add 退回 CPU，已从最终补丁移除）：l3_01/03/10/11 逐帧完全一致（Δgap=0）；
+> XNNPACK vs CPU 整链差异源自 XNNPACK 卷积数值（LM 多解分支），与 Add 无关。补丁/脚本
+> `Monado_CV10/tools/ort-xnnpack-add/`；Android arm64 `libonnxruntime.so` 已交叉编译（17.99 MB，md5 `1d922edb...`）。
+> 额外发现既有双视角 worker 线程竞态（同输入可出现 103.095/107.667/124.19 mm 三种首帧 gap），
+> `MERCURY_WORKER_THREADS=1` 后回放确定（默认生产仍 4），根因待单独排查。
+> 真机 ms 与整链回归仍待手机在线。
+
 **现状**：XNNPACK 2 线程比 CPU 快约 20%，但模型里大量算子不在 XNNPACK EP 支持表里：
 - DetNet：Conv 51（支持）、Clip 36（不支持）、Add 10（不支持）、Gemm 3（支持）、BatchNorm 2（运行时一般被折叠）、
   Slice 4、Sigmoid 1、Flatten 1（不支持）。
