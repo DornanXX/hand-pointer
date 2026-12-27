@@ -115,3 +115,12 @@ python partition_ledger.py ~/hvrg/mercury-probe/models/*.onnx \
 
 工作数据：`~/hvrg/mercury-probe/quant/{models_surg,models_exact,models_mix_det,models_mix_kpt,replay_full/surg}`；
 代码提交 `Monado_CV10 c8f6ade`。
+
+
+## 7. 后续（2026-12-27 晚）：XNNPACK EP Add 内核已实现
+
+按 §5 的第 1 条杠杆完成主机预研：给 ORT v1.22.0 XNNPACK EP 补了 float32 rank-4 Add 内核 + layout transform NHWC 转换，
+**22 个残差 Add 全部从 CPU fallback 消失**（DetNet 10 + KeyNet 12），跨区边界量预计 -96.7% / -94.2%，
+模型级数值与 CPU 差 ≤1.3e-5、关键点质心差 0 px；回放 A/B（Add 在 XNNPACK vs Add 回退 CPU）逐帧完全一致。
+完整报告：`docs/l3-xnnpack-add-kernel-2026-12-27.md`，补丁与脚本：`Monado_CV10/tools/ort-xnnpack-add/`。
+本报告的 FC→Conv 完整手术仍不建议进主线（Add 已解决，手术收益更小且会引入 1e-7 级行为翻转）。
