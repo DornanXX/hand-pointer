@@ -10,7 +10,7 @@
 - 数值等价：64 帧实测 DetNet max abs diff **5.36e-6**，KeyNet heatmap **2.28e-6**、depth 1.68e-6、extras 1.29e-5、curls 2.86e-6；21 关键点 soft-argmax 质心误差 **0.00000 px**；CPU EP 与 Python ORT 1.23.2 基线逐值 0 差异。
 - 流水线 A/B：临时让 XNNPACK 把 Add 退回 CPU 作为对照，4 段代表 clip 上「Add 在 XNNPACK」与「Add 回退 CPU」的逐帧回放输出**完全一致**（Δgap=0、tracked/pinched/gesture 差异全 0），说明 Add 内核对行为零扰动。
 - 与纯 CPU EP 的 XNNPACK 回放差异来自 XNNPACK 卷积本身的数值特性（~1e-5 扰动经运动学 LM 放大，聚类到不同解），不是 Add 内核导致；例如 l3_01 首帧 gap 107.667 vs 110.995 mm，l3_11 遮挡 clip 的 tracked 169 vs 168/pinchF 0 vs 26。
-- 额外发现并规避了一个**与本改动无关的既有非确定性**：Monado 双视角 worker 线程并行跑 KeyNet 时结果依赖调度，同一 clip 可出现 103.095 / 107.667 / 124.19 mm 三种首帧 gap。加 `MERCURY_WORKER_THREADS` 环境变量（默认仍为 4）后，回放测试设 1 即完全确定；`scripts/run_l3_suite.sh` 默认设 1。根因（两视角 keypoint 线程间竞态）待单独排查。
+- 额外发现了一个**与本改动无关的既有非确定性**，已于 2026-12-28 定位修复：根因是 `MERCURY_ENHANCE` 的 `DEBUG_GET_ONCE_BOOL_OPTION` 惰性初始化竞态（首帧双视角检测并发时一个视角读到未初始化的 false、跳过 CLAHE，导致 103.095 / 107.667 / 124.19 mm 等不同解）；修复后 production 默认 `MERCURY_WORKER_THREADS=4` 回放确定，详见 `docs/l3-worker-race-2026-12-28.md`。
 - Android arm64 的 patched `libonnxruntime.so` 已交叉编译（见 §4）。
 - **真机上实测（2026-12-28，PGEM10 / Android 16，`mercury_bench --ep xnnpack`，iters=100，`taskset ff`）**：Add 进 XNNPACK 后设备 profile 确认 DetNet 的 10 个 Add 执行在 `XnnpackExecutionProvider`（原为 `CPUExecutionProvider`）；最佳配置从原来的 ORT t=2/xnn=2 变为 **t=4/xnn=4**，total p50 **4.01–4.14 ms**（det 1.20–1.23 / kpt 2.25–2.34），比旧库同配置（12.7–18.2 ms，Add 回退 CPU 时 4 线程严重退化）快 3–4×，比旧库最佳（t=2，7.08–7.97 ms）快 ~1.8×，比同窗口 CPU EP（t=3，11.77 ms）快 ~2.9×。详见 §5。
 
@@ -73,7 +73,7 @@ CPU EP 与 XNNPACK EP 对参考 numpy 结果 max abs 均为 0.0，两者互差 0
 
 ### 3.3 回放回归
 
-**非确定性发现**：多视角 worker 线程（默认 4）并行跑左右眼 KeyNet 时，同一输入同一二进制会得到 103.095 / 107.667 / 124.19 mm 三种首帧 gap，旧二进制（env2 ORT）同样复现；限制 worker 线程为 1 后 8 路并行也完全一致。为此在 `hg_sync.cpp` 加了 `MERCURY_WORKER_THREADS` 环境变量（1..8，默认 4 不变），`tools/mercury-replay/scripts/run_l3_suite.sh` 默认导出 1。该问题与 Add 内核无关（CPU/XNNPACK、新旧 ORT 都有）。
+**非确定性发现（已修复）**：`MERCURY_WORKER_THREADS=4` 时同一输入同一二进制曾出现 103.095 / 107.667 / 124.19 mm 三种首帧 gap（旧二进制、CPU/XNNPACK 都有）。2026-12-28 定位为 `DEBUG_GET_ONCE_BOOL_OPTION(mercury_enable_enhance, ...)` 非线程安全惰性初始化：首帧双视角检测并发时一个 view 读到未初始化的 false 而跳过增强（见 `docs/l3-worker-race-2026-12-28.md`）。修复为创建线程缓存 `enable_enhance` 到 tuneable 值；复验 worker=4 连跑 20 次 l3_01 CSV 一致、12 段套件 worker=4 与 worker=1 CSV 逐字节一致。`MERCURY_WORKER_THREADS` 保留为诊断开关（默认 4），`run_l3_suite.sh` 不再强制设 1。
 
 **Add 内核隔离 A/B**（单 worker，临时环境开关 `XNNPACK_DISABLE_ADD=1` 让 XNNPACK 把 Add 退回 CPU；开关不进最终补丁）：
 
@@ -163,11 +163,11 @@ adb -s $S shell 'cd /data/local/tmp/mb/gate2 && cp libonnxruntime.add.so libonnx
 - 内核只接受 float32、rank-4、dims 已知且正的 Add；不处理 QDQ/int8/fp16/rank 可变/低秩 bias 广播，不参与 Clip 融合（XNNPACK 的 binary op 本身支持 output_min/max clamp，但 Add+Clip 融合需要额外图模式，本次未做）。
 - 真机实测已完成（§5）：Add 内核把 XNNPACK 最佳配置从 t=2（~7.5 ms）推到 t=4（~4.1 ms），并消除了旧库 t=4 的分区切换退化。
 - 后续集成注意：Monado APK 里若切到 XNNPACK 路径，应把 ORT/xnn 线程设为 4（不要用默认 8 或沿用 CPU 的 3）；仍需保留 CPU EP 回退开关。设备侧 12 段端到端回归需要重新打包 APK（APK 内 `libonnxruntime.so` 尚未替换）并在真机跑采集/跟踪链路，本轮只完成了 bench 口径的模型耗时验证；离线 12 段回放结论见 §3.3（host 上完成）。
-- 多视角 worker 竞态（见 §3.3）是独立于本任务的真实问题，影响回放可复现性和生产端逐次一致性；建议后续单独定位（可用 TSan 或把 keypoint 线程改为顺序）。
+- 多视角 worker 竞态（见 §3.3）已定位并修复（2026-12-28，`docs/l3-worker-race-2026-12-28.md`）；通用 `DEBUG_GET_ONCE_*` 宏族仍非线程安全，后续 worker 路径勿直接调用。
 - 其余 KeyNet CPU fallback（BatchNorm/Clip/Reshape/Unsqueeze/Mul/Concat/Flatten + nchwc 重排）仍在；Add 解决后最大单类边界已消失，若还要继续压缩，需要给 XNNPACK EP 补 Concat/Mul/Reshape 等，成本高收益小，暂不做。
 
 ## 7. 产物位置
 
 - ORT 补丁与复现脚本：`Monado_CV10/tools/ort-xnnpack-add/{xnnpack-add.patch,README.md,scripts/}`；host patched lib 在 `~/hvrg/ort-src/build_host/Release/libonnxruntime.1.22.0.dylib`；Android 产物见 §4。
 - 验证日志/数据：`~/hvrg/ort-src/`（源码+deps）、`/tmp/ort_check/`（数值对拍工具与输入输出）、`~/hvrg/mercury-probe/quant/replay_ab/`（A/B 回放）、`replay_full/{cpu_det,xnn_det}/`（12 段对比）。
-- 回放工具更新：`tools/mercury-replay/scripts/run_l3_suite.sh` 默认 `MERCURY_WORKER_THREADS=1`；`src/xrt/tracking/hand/mercury/hg_sync.cpp` 新增 `MERCURY_WORKER_THREADS`。
+- 回放工具更新：`tools/mercury-replay/scripts/run_l3_suite.sh` 保持默认 worker=4（2026-12-28 修复后恢复，不再强制 1）；`src/xrt/tracking/hand/mercury/hg_sync.cpp` 保留 `MERCURY_WORKER_THREADS` 诊断开关。竞态修复细节见 `docs/l3-worker-race-2026-12-28.md`。

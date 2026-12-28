@@ -98,8 +98,10 @@
 > 回放隔离 A/B（临时开关让 Add 退回 CPU，已从最终补丁移除）：l3_01/03/10/11 逐帧完全一致（Δgap=0）；
 > XNNPACK vs CPU 整链差异源自 XNNPACK 卷积数值（LM 多解分支），与 Add 无关。补丁/脚本
 > `Monado_CV10/tools/ort-xnnpack-add/`；Android arm64 `libonnxruntime.so` 已交叉编译（17.99 MB，md5 `1d922edb...`）。
-> 额外发现既有双视角 worker 线程竞态（同输入可出现 103.095/107.667/124.19 mm 三种首帧 gap），
-> `MERCURY_WORKER_THREADS=1` 后回放确定（默认生产仍 4），根因待单独排查。
+> 额外发现既有双视角 worker 线程非确定性（同输入可出现 103.095/107.667/124.19 mm 三种首帧 gap），
+> 2026-12-28 已定位并修复：为 `MERCURY_ENHANCE` 惰性初始化竞态（`DEBUG_GET_ONCE_BOOL_OPTION` 非线程安全，
+> 首帧一个视角跳过 CLAHE）；修复后默认 worker=4 回放确定（l3_01×20、12 段套件与 worker=1 逐字节一致），
+> 详见 `docs/l3-worker-race-2026-12-28.md`。
 > 真机 ms 与整链回归仍待手机在线。
 
 **现状**：XNNPACK 2 线程比 CPU 快约 20%，但模型里大量算子不在 XNNPACK EP 支持表里：
