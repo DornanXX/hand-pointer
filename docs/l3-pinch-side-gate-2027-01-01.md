@@ -12,7 +12,7 @@
   出现误触，且前向片段会掉按压（详见 §2）。
 - **纯“相对自身基线”的 dip 也不可行**：滚动 2 s 基线下的相对下陷在 11（0.64）和 12（0.58）比 07/08
   真实捏合（0.77–0.84）还深，信号本身不可分（§3）。
-- **可行的方向是“侧向姿态自适应的相对门控”**：从掌面法向计算姿态量 `nz = |palm_normal · z|`，
+- **可行的方向是“侧向姿态自适应的相对门控”**（已实现为默认关闭的可选门控，§6）：从掌面法向计算姿态量 `nz = |palm_normal · z|`，
   侧向（`nz` 小）时切换到一套更宽的比例门限；前向保持生产配置不变。选定配置
   `nz<0.42；侧向 r2 enter<0.58 / release>0.64；r3 enter<0.80 / release>0.90`
   在 12 段上得到：
@@ -125,7 +125,7 @@ side_release_ratio_3d    = 0.90
 | 05 | — | 0/3 | 不变（手背，模型层） |
 | 06 | — | 0/3 | 不变（手背，模型层） |
 | 07 | 119,136,150 | **3/3** | +3（真值窗 118–127/133–142/149–159） |
-| 08 | 122,139,154 | **3/3** | +3（真值窗 123–130/139–147/155–165） |
+| 08 | 122,138,154 | **3/3** | +3（真值窗 123–130/139–147/155–165；C++ 逐帧瞬时 nz 版；Python 3 帧中值版为 122/139/154，同一窗） |
 | 09 | — | 0/0 | 无变化 |
 | 10 | 93,105 | 2/2 | 不变 |
 | 11 | — | 0/0 | 无变化 |
@@ -135,7 +135,7 @@ side_release_ratio_3d    = 0.90
 - 侧向模式里实际起决定作用的是**像面比例 r2**（侧向捏合时拇指-食指在画面内合拢，r2 从张开 ~0.60–0.78
   降到 0.48–0.59）；`r3` 只作宽松合理性约束（≥0.74 即可全过），`sr3` 也几乎不触发，
   arming/release 主要由 r2 的 0.64 完成。
-- 07 的三次按压在帧 119/136/150，08 在 122/139/154，比真值窗起点早 1–2 帧（门控在掰合后 median3
+- 07 的三次按压在帧 119/136/150，08 在 122/138/154（C++ 瞬时 nz 版），比真值窗起点早 1–2 帧（门控在掰合后 median3
   确认即触发，属正常提前量；MediaPipe 参考 press 在 i=137/144 等）。
 - 07 第三次捏合的 r2（median3 ≈0.573）离 0.58 门限只有 ~0.01 余量；08 张开时 r2 最低约 0.60，
   离 release 0.64 只有 ~0.04 余量。这是当前最大的过拟合风险点。
@@ -162,5 +162,25 @@ side_release_ratio_3d    = 0.90
   12 双手回归）。
 - 真值窗口：07/08 的窗口来自 Orion（脚本 3 次捏合、时间窗与采集说明一致），不是人工逐帧标注；
   若后续补采，建议同时记录人工标记。
-- 实现侧向姿态量需要在 `PinchSample` 增加 `index_prox`、`little_prox`（或直接给法向 z），
-  pipeline 里已经能拿到这两个关节；本次只加了 `MERCURY_PINCH_DUMP` 诊断导出，**未改 `hg_pinch` 生产逻辑**。
+- 已在 `hg_pinch` 落地为默认关闭的可选门控（见 §6），pipeline 默认仍走原前向门；启用需 `MERCURY_PINCH_SIDE=1`。
+
+## 6. 落地实现（2027-01-01）
+
+- `Monado_CV10/src/xrt/tracking/hand/mercury/hg_pinch.hpp`：
+  - `PinchGateConfig` 增加 `side_nz_threshold`（默认 0，关闭）、`side_enter/release_ratio_image`（0.58/0.64）、
+    `side_enter/release_ratio_3d`（0.80/0.90）；
+  - `PinchSample` 增加 `index_proximal[3]`、`little_proximal[3]`；`update()` 在 `side_nz_threshold > 0` 时
+    用 `middle_proximal` 与这两点算掌面法向，`|n_z|/|n| < threshold` 时用侧向比例，否则用前向比例；
+    点退化/全零时 `nlen <= 1e-12`，按前向处理（不会产生 NaN）。
+  - 默认配置下行为与之前逐帧完全等价（阈值 0）。
+- `mercury_hand_pipeline.cpp`：填 `sample.index_proximal/little_proximal`；`MERCURY_PINCH_SIDE=1`（且非 "0"）
+  时构建配置带 `side_nz_threshold = 0.42`，否则保持关闭。`ht_ctrl_emu.cpp` 的 emulator 同步填这两组点。
+- 单元测试：`tools/mercury-replay/pinch_gate_test.cpp`（CMake 目标 `mercury-pinch-test`，纯头文件）覆盖
+  前向捏合、默认关闭拒绝侧向比例、侧向边缘掌触发、前向掌仍走严格门、退化法向、食指伸展门、回差/释放、
+  缺帧恢复，全部通过（`all checks passed`）。
+- 回放 A/B（12 段，`mercury-replay`）：
+  - `MERCURY_PINCH_SIDE` 未设置：12 段 CSV 与 `/tmp/suite_w4` 基线 **逐字节一致**（默认关闭无回归）；
+  - `MERCURY_PINCH_SIDE=1`：仅 `l3_07_side_45_left.csv`、`l3_08_side_45_right.csv` 的
+    `pinched/pressed/released` 列变化；07 bright 120/137/151（frame 119/136/150，pinch_frames 23）、
+    08 bright 123/139/155（frame 122/138/154，pinch_frames 31），其余 10 段（含 01–04、10、09/11/12）输出不变。
+  - 与 Python 侧向仿真结果一致（Python 3 帧中值版与 C++ 瞬时版只在 08 第 2 次按压差 1 帧，均 3/3 且在真值窗内）。

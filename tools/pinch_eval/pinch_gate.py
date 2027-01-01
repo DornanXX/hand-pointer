@@ -34,10 +34,10 @@ class PinchGateConfig:
     # When enabled and the caller marks a frame as side (|palm normal . z| <
     # threshold), these looser enter/release ratios replace the front ratios.
     side_nz_threshold: float = 0.0
-    side_enter_ratio_image: float = 0.60
-    side_release_ratio_image: float = 0.70
-    side_enter_ratio_3d: float = 0.75
-    side_release_ratio_3d: float = 0.85
+    side_enter_ratio_image: float = 0.58
+    side_release_ratio_image: float = 0.64
+    side_enter_ratio_3d: float = 0.80
+    side_release_ratio_3d: float = 0.90
 
 
 @dataclass

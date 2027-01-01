@@ -40,3 +40,8 @@ the side-view clips (07/08) without false presses on 11/12; a pose-adaptive side
 (`|palm_normal · z| < 0.42`, side ratios r2 enter 0.58 / release 0.64, r3 enter 0.80 /
 release 0.90; front unchanged) gets 07/08 3/3 + 3/3 while keeping 01–04 12/12, 10 2/2 and
 09/11/12 at 0 FP in this experiment.
+
+The gate is now implemented in `hg_pinch.hpp` (default off; `MERCURY_PINCH_SIDE=1` enables
+`side_nz_threshold = 0.42` in the pipeline). Unit test: `mercury-pinch-test`; replay A/B
+(side off byte-identical to the baseline; side on changes only 07/08 pinch columns) is
+recorded in the doc §6.
