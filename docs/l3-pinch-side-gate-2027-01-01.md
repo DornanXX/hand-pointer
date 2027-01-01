@@ -162,7 +162,7 @@ side_release_ratio_3d    = 0.90
   12 双手回归）。
 - 真值窗口：07/08 的窗口来自 Orion（脚本 3 次捏合、时间窗与采集说明一致），不是人工逐帧标注；
   若后续补采，建议同时记录人工标记。
-- 已在 `hg_pinch` 落地为默认关闭的可选门控（见 §6），pipeline 默认仍走原前向门；启用需 `MERCURY_PINCH_SIDE=1`。
+- 已在 `hg_pinch` 落地为默认关闭的可选门控（见 §6），pipeline 默认仍走原前向门；回放用 `MERCURY_PINCH_SIDE=1`，Android 真机用全局设置 `hvrg_pinch_side 1`（见 §7）。
 
 ## 6. 落地实现（2027-01-01）
 
@@ -184,3 +184,43 @@ side_release_ratio_3d    = 0.90
     `pinched/pressed/released` 列变化；07 bright 120/137/151（frame 119/136/150，pinch_frames 23）、
     08 bright 123/139/155（frame 122/138/154，pinch_frames 31），其余 10 段（含 01–04、10、09/11/12）输出不变。
   - 与 Python 侧向仿真结果一致（Python 3 帧中值版与 C++ 瞬时版只在 08 第 2 次按压差 1 帧，均 3/3 且在真值窗内）。
+
+## 7. Android 设置开关、重打包与真机 A/B 工具（2027-01-01）
+
+`MERCURY_PINCH_SIDE` 是环境变量，App 进程里 adb 无法设置；因此把开关改成 `Settings.Global` 读取并在创建管线时显式传给 JNI：
+
+- `Cv10HandTrackingService.java`：新增 `PINCH_SIDE_SETTING = "hvrg_pinch_side"`（`1` / `true` / `on` 为开，默认关），
+  仅在 Mercury 后端生效；服务启动日志变为 `hand backend=<backend> pinch_side=<0|1>`；调用
+  `MercuryBridge.nativeCreate(modelsDir, calibPath, sidePinch)`。
+- `MercuryBridge.java`：`nativeCreate` 增加 `boolean sidePinch` 参数。
+- `mercury_hand_jni.cpp`：`nativeCreate` 接 `jboolean side_pinch`，传给 `MercuryHandPipeline::init(..., side_pinch, ...)`；
+  日志 `pipeline created (models=..., side_pinch=0|1)`。
+- `mercury_hand_pipeline.{hpp,cpp}`：`init` 多一个 `bool side_pinch`，`PinchState` 改为
+  `PinchState(bool)` → `config(bool)`；`side_pinch` 或 `MERCURY_PINCH_SIDE`（本地诊断回退）为真时
+  `side_nz_threshold = 0.42`，其余参数沿用 `hg_pinch.hpp` 默认值。`side_pinch_` 记在管线成员上。
+- 注意：设置只在**新建管线**时读取，改完要重启裸手追踪（或重开 App）。
+
+重打包（macOS 本机离线）：
+
+```sh
+JAVA_HOME=~/hvrg/jdk17/Contents/Home ANDROID_HOME=~/Library/Android/sdk \
+PATH=$HOME/hvrg/mercury-probe/env2/bin:$PATH \
+./gradlew --offline -Pcv10Abi=arm64-v8a :src:xrt:targets:openxr_android:assembleOutOfProcessDebug
+```
+
+产物 `src/xrt/targets/openxr_android/build/outputs/apk/outOfProcess/debug/openxr_android-outOfProcess-debug.apk`：
+81,251,624 B，md5 `7232526c40510edd8ebcb955cdf25815`；`lib/arm64-v8a/libonnxruntime.so` md5
+`1d922edbc594f699d821b822b0a7f017`（patched Add 内核不变）；`libmercury_hand_jni.so` 含
+`pipeline created (models=%s, side_pinch=%d)`，`classes.dex` 含 `hvrg_pinch_side`。
+
+真机 A/B 工具（`hand-pointer/tools/device_ab/`，仅标准库，读 `CV10HandTrackingService` 现有日志）：
+
+- `ab_capture.py set --backend mercury|mediapipe --pinch-side 0|1`：写全局设置并回显；
+- `ab_capture.py capture --seconds N --out FILE --analyze`：`logcat -c` 后录 `CV10HandService:I` 并即时汇总；
+- `ab_capture.py analyze FILE... [--events] [--json FILE]`：离线解析
+  `latency`（hand tracked 每 2 s 一条 + pinch 事件）的 n/p50/p90/p95/mean/min/max、
+  `stats` 首尾差值算 `bright_fps`/`uvc_fps`/`tracked% of bright`、pinch down/up 次数与事件时间线、
+  gesture 变化次数，并核对日志里的 `backend`/`pinch_side` 实际生效值。详见 `tools/device_ab/README.md`。
+
+状态：APK 已构建完成；手机当前离线，**尚未装机/跑真机 A/B**。装机后用三组对照：MediaPipe（默认）、
+Mercury + `hvrg_pinch_side 0`、Mercury + `hvrg_pinch_side 1`（重点侧向 45°/手背/遮挡动作）。

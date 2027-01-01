@@ -1009,3 +1009,8 @@ P0 全部完成（P0-2 于 2026-12-15 记为通过）；P1-6 于 2026-12-16 实�
 **项目目标**：始终是给**华为 VR Glass（CV10）**做手势追踪（不是华为 Vision Glass）；目标用户用同款眼镜，出厂标定按台从 HID locator 自动读取，不做用户侧棋盘格标定流程。
 
 **2026-12-31 新增（Orion 评估）**：调研 [abundance-company/orion](https://github.com/abundance-company/orion)（metric 3D stereo hand tracking，21 点 3D+旋转，orion-s 40.9M / orion-tiny 36.9M，代码 Apache-2.0，**权重 CC BY-NC-SA 4.0 非商用**；要求已校正行对齐双目 + 针孔 K/baseline）。结论：**不直接替换 Mercury**（Mercury 已是双目原生 21 点 + 26DOF LM，~11 MB / 真机 4.1 ms；Orion 体量大且输入需鱼眼校正到 640×480 单色，训练域差距大）。可借鉴：Stereo FTL / 直接 3D 预测、速度感知跳变门控、单眼 ≤10 帧桥接、≤5 帧补洞、头/世界系 One-Euro 平滑、双目检测极线门控、8× 暗/4× 亮曝光增强；若离线验证在 l3_03 低光 / l3_11 遮挡更好，再评估许可允许下作离线教师/伪标签微调 Mercury。已搭离线脚本 `tools/orion_eval/{rectify.py,run_orion.py,compare_mercury.py,README.md}`。离线对比 12/12 段已完成（01–12）：正面/逆光/低光/左手很好（gap MAE 3.5–7.6 mm、捏合 ≥96–99%、覆盖 100%，l3_01 首 93 帧手性翻转），遮挡段误报 1 次按压（FP38）；侧向 07/08 绝对 gap 偏大 +15–25 mm 但 **Orion 3/3 检出捏合而 Mercury 0/3**（相对门控值得借鉴）；双手 12 Orion 双手全程有效。12/12 段完成（02 远距、05/06 手背、09 快挥补跑完）：手背 05/06 Orion 3/3 而 Mercury 0/3，09 覆盖 91% vs 80% 但手性标反。详见 `docs/l3-orion-eval-2026-12-31.md`；据侧向线索完成 hg_pinch 侧向姿态自适应离线试验（07/08 均 3/3、A+10 14/14、零误触，默认关闭）见 `docs/l3-pinch-side-gate-2027-01-01.md`。
+
+**2027-01-01 新增**：侧向捏合门控已落地为默认关闭的可选配置（`hg_pinch.hpp`，`MERCURY_PINCH_SIDE`/Android `hvrg_pinch_side`），
+新增 Android `hvrg_pinch_side` 全局设置与 JNI 传参、重打 APK（md5 `7232526c…`）、真机 A/B 日志工具
+`tools/device_ab/ab_capture.py`；单测 `mercury-pinch-test` 通过，12 段回放默认关闭逐字节无回归、开启仅 07/08 变化。
+详见 `docs/l3-pinch-side-gate-2027-01-01.md` §6–§7。
